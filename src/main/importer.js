@@ -6,7 +6,7 @@ import { getOrCreateCollection, addToCollection } from './collections'
 import { EXTENSIONS, detectFormat, openBook } from './formats'
 import { natural } from './formats/util'
 
-const libDir = () => join(app.getPath('userData'), 'library')
+export const libDir = () => join(app.getPath('userData'), 'library')
 export const coverDir = () => join(app.getPath('userData'), 'covers')
 
 const isSupported = (f) => EXTENSIONS.includes(extname(f).slice(1).toLowerCase())
@@ -90,6 +90,7 @@ async function importBook(src) {
     } catch {
       // ignore
     }
+    book = null
     await fs.unlink(dest).catch(() => {})
     return { error: err.message }
   } finally {
@@ -101,54 +102,79 @@ async function importBook(src) {
   }
 }
 
-// groupByFolder: every folder that directly contains comics becomes a collection,
-// ordered by filename (Issue 2 before Issue 10)
-async function importMany(paths, groupByFolder) {
+// paths can be files and/or folders. A folder becomes a collection (named after the
+// folder, ordered by filename); loose files are just added to the library.
+async function importMany(paths, onProgress) {
   await fs.mkdir(libDir(), { recursive: true })
   await fs.mkdir(coverDir(), { recursive: true })
 
-  const files = []
+  const files = [] // { f, group }
   for (const p of paths) {
-    if ((await fs.stat(p)).isDirectory()) {
-      for await (const f of walk(p)) if (isSupported(f)) files.push(f)
+    let st
+    try {
+      st = await fs.stat(p)
+    } catch {
+      continue
+    }
+    if (st.isDirectory()) {
+      for await (const f of walk(p)) if (isSupported(f)) files.push({ f, group: true })
     } else if (isSupported(p)) {
-      files.push(p)
+      files.push({ f: p, group: false })
     }
   }
-  files.sort(natural)
+  files.sort((a, b) => natural(a.f, b.f))
 
   let added = 0
   let skipped = 0
   const groups = new Map() // folder name -> book ids, in order
-  for (const f of files) {
+  for (const [i, { f, group }] of files.entries()) {
+    onProgress?.({ done: i, total: files.length, name: basename(f) })
     const r = await importBook(f)
     if (r.error) {
       skipped++
       continue
     }
     if (r.isNew) added++
-    if (groupByFolder) {
+    if (group) {
       const name = basename(dirname(f)) || 'Imported'
       if (!groups.has(name)) groups.set(name, [])
       groups.get(name).push(r.id)
     }
   }
+  onProgress?.({ done: files.length, total: files.length, name: '' })
 
   for (const [name, ids] of groups) addToCollection(getOrCreateCollection(name), ids)
   return { added, skipped, collections: groups.size }
 }
 
+// sends progress updates to the window that asked for the import
+const progressTo = (event) => (p) => {
+  try {
+    event.sender.send('import:progress', p)
+  } catch {
+    // window closed
+  }
+}
+
 export function registerImportHandlers() {
-  ipcMain.handle('import:files', async () => {
+  const empty = { added: 0, skipped: 0, collections: 0 }
+
+  ipcMain.handle('import:files', async (event) => {
     const r = await dialog.showOpenDialog({
       properties: ['openFile', 'multiSelections'],
       filters: [{ name: 'Comics & books', extensions: EXTENSIONS }]
     })
-    return r.canceled ? { added: 0, skipped: 0, collections: 0 } : importMany(r.filePaths, false)
+    return r.canceled ? empty : importMany(r.filePaths, progressTo(event))
   })
 
-  ipcMain.handle('import:folder', async () => {
+  ipcMain.handle('import:folder', async (event) => {
     const r = await dialog.showOpenDialog({ properties: ['openDirectory'] })
-    return r.canceled ? { added: 0, skipped: 0, collections: 0 } : importMany(r.filePaths, true)
+    return r.canceled ? empty : importMany(r.filePaths, progressTo(event))
+  })
+
+  // files or folders dropped onto the window
+  ipcMain.handle('import:paths', async (event, paths) => {
+    const list = (Array.isArray(paths) ? paths : []).filter((p) => typeof p === 'string')
+    return list.length ? importMany(list, progressTo(event)) : empty
   })
 }

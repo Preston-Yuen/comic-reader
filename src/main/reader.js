@@ -43,6 +43,20 @@ function getPage(id, index) {
   return p
 }
 
+// Windows won't delete a file that's still open, so anything that deletes a comic
+// calls this first
+export async function releaseBook(id) {
+  if (cache.id !== id) return
+  const pending = cache.promise
+  cache = { id: null, promise: null }
+  pageCache.clear()
+  try {
+    await (await pending).close()
+  } catch {
+    // it never opened, nothing to close
+  }
+}
+
 // handles comic://page/<bookId>/<pageIndex>
 export async function servePage(url) {
   const [, idStr, indexStr] = url.pathname.split('/')
@@ -66,17 +80,22 @@ export function registerReaderHandlers() {
     const book = await getBook(id)
     const row = db
       .prepare(
-        `SELECT b.title, p.current_page
+        `SELECT b.title, b.rtl, p.current_page
          FROM books b LEFT JOIN progress p ON p.book_id = b.id
          WHERE b.id = ?`
       )
       .get(id)
     db.prepare(`UPDATE progress SET last_read = datetime('now') WHERE book_id = ?`).run(id)
+
+    const saved = row.current_page ?? 0
+    const finished = book.pageCount > 1 && saved >= book.pageCount - 1
     return {
       id,
       title: row.title,
+      rtl: !!row.rtl,
       page_count: book.pageCount,
-      current_page: Math.min(row.current_page ?? 0, book.pageCount - 1)
+      // a finished comic reopens from the beginning
+      current_page: finished ? 0 : Math.min(saved, book.pageCount - 1)
     }
   })
 

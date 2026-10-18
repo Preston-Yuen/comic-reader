@@ -6,6 +6,7 @@ import { registerImportHandlers } from './importer'
 import { registerCoverScheme, registerLibraryHandlers } from './library'
 import { registerReaderHandlers } from './reader'
 import { registerCollectionHandlers } from './collections'
+import { registerBookHandlers } from './books'
 
 registerCoverScheme()
 
@@ -55,6 +56,7 @@ app.whenReady().then(() => {
   registerLibraryHandlers()
   registerReaderHandlers()
   registerCollectionHandlers()
+  registerBookHandlers()
   // Set app user model id for windows
   electronApp.setAppUserModelId('com.electron')
 

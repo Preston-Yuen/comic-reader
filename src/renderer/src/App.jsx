@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import {
   Layers,
   BookOpen,
@@ -14,7 +14,8 @@ import {
   Pencil,
   Trash2,
   X,
-  Plus
+  Plus,
+  Upload
 } from 'lucide-react'
 import Reader from './components/Reader'
 import BookCard from './components/BookCard'
@@ -59,7 +60,10 @@ function App() {
   const [view, setView] = useState(null) // null = whole library, otherwise a collection id
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
+  const [progress, setProgress] = useState(null) // { done, total, name } while importing
+  const [dropping, setDropping] = useState(false)
   const [openId, setOpenId] = useState(null)
+  const [queue, setQueue] = useState(null) // ordered book ids to continue through (collections)
 
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState('title')
@@ -67,9 +71,12 @@ function App() {
 
   const [selected, setSelected] = useState(() => new Set())
   const [menu, setMenu] = useState(null) // { x, y, above, bookIds }
-  const [dialog, setDialog] = useState(null) // { mode: 'create' | 'rename', bookIds? }
+  const [dialog, setDialog] = useState(null) // { mode: 'create' | 'rename' | 'rename-book', bookIds?, bookId? }
   const [dragId, setDragId] = useState(null)
   const [overId, setOverId] = useState(null)
+
+  const dragDepth = useRef(0)
+  const latest = useRef({}) // newest versions of functions, for the window-level listeners
 
   const refresh = useCallback(async () => {
     const [b, c] = await Promise.all([window.api.listBooks(), window.api.listCollections()])
@@ -81,6 +88,20 @@ function App() {
   useEffect(() => {
     refresh()
   }, [refresh])
+
+  // live import progress from the main process
+  useEffect(
+    () =>
+      window.api.onImportProgress((p) => {
+        if (p.done >= p.total) {
+          setProgress(null)
+          return
+        }
+        setProgress(p)
+        setStatus(`Importing ${p.done + 1} / ${p.total} · ${p.name}`)
+      }),
+    []
+  )
 
   // ---------- derived data ----------
   const booksById = useMemo(() => new Map(books.map((b) => [b.id, b])), [books])
@@ -127,8 +148,35 @@ function App() {
 
   // dragging only makes sense when we're showing the whole collection in its own order
   const canReorder = view !== null && sort === 'custom' && filter === 'all' && !query.trim()
-  const nextUp = view !== null ? scoped.find((b) => !isFinished(b)) : null
   const atTop = view === null && filter === 'all' && !query.trim()
+
+  // ---------- reading: which comic comes next? ----------
+  // inside a collection we continue through it; from the main library a comic that
+  // lives in exactly one collection continues through that one
+  const queueFor = (id) => {
+    if (view !== null) return scoped.map((b) => b.id)
+    const m = membership.get(id)
+    return m && m.size === 1 ? byCollection.get([...m][0]) : null
+  }
+
+  const openReader = (id, q = queueFor(id)) => {
+    setQueue(q)
+    setOpenId(id)
+  }
+
+  const nextUp = view !== null ? scoped.find((b) => !isFinished(b)) : null
+
+  const nextBook = useMemo(() => {
+    if (openId === null || !queue) return null
+    const i = queue.indexOf(openId)
+    return i >= 0 ? (booksById.get(queue[i + 1]) ?? null) : null
+  }, [openId, queue, booksById])
+
+  const closeReader = () => {
+    setOpenId(null)
+    setQueue(null)
+    refresh()
+  }
 
   // ---------- navigation ----------
   const clearSelection = useCallback(() => setSelected(new Set()), [])
@@ -155,17 +203,6 @@ function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
-  // Esc: clear the selection first, then leave the collection
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.key !== 'Escape' || openId !== null || dialog || menu) return
-      if (selected.size > 0) clearSelection()
-      else if (view !== null) closeCollection()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [openId, dialog, menu, selected, view, clearSelection, closeCollection])
-
   // ---------- actions ----------
   const run = async (fn) => {
     setBusy(true)
@@ -181,6 +218,7 @@ function App() {
       console.error(err)
       setStatus(`Error: ${err.message}`)
     } finally {
+      setProgress(null)
       setBusy(false)
     }
   }
@@ -201,6 +239,22 @@ function App() {
     await refresh()
   }
 
+  const deleteBooks = async (ids) => {
+    if (!ids.length) return
+    const what =
+      ids.length === 1
+        ? `"${booksById.get(ids[0])?.title ?? 'this comic'}"`
+        : `${ids.length} comics`
+    const ok = window.confirm(
+      `Delete ${what} from your library?\n\nThe app's copy is removed, along with its progress, rating and collections. The original files you imported stay where they are.`
+    )
+    if (!ok) return
+    const r = await window.api.deleteBooks(ids)
+    setStatus(`Deleted ${r.removed} comic(s)`)
+    clearSelection()
+    await refresh()
+  }
+
   const submitDialog = async (name) => {
     const d = dialog
     setDialog(null)
@@ -214,6 +268,9 @@ function App() {
       } else {
         setStatus(`Created "${name}"`)
       }
+    } else if (d.mode === 'rename-book') {
+      const r = await window.api.updateBook(d.bookId, { title: name })
+      if (r.error) setStatus(r.error)
     } else {
       const r = await window.api.renameCollection(view, name)
       if (r.error) setStatus(r.error)
@@ -234,10 +291,65 @@ function App() {
     await window.api.rateBook(id, n)
   }
 
-  const closeReader = () => {
-    setOpenId(null)
-    refresh()
-  }
+  latest.current = { run, deleteBooks }
+
+  // ---------- keyboard: Esc backs out, Delete removes the selection ----------
+  useEffect(() => {
+    const onKey = (e) => {
+      if (openId !== null || dialog || menu) return
+      if (e.key === 'Escape') {
+        if (selected.size > 0) clearSelection()
+        else if (view !== null) closeCollection()
+      } else if (e.key === 'Delete' && selected.size > 0 && e.target?.tagName !== 'INPUT') {
+        latest.current.deleteBooks([...selected])
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [openId, dialog, menu, selected, view, clearSelection, closeCollection])
+
+  // ---------- drag files / folders onto the window to import them ----------
+  useEffect(() => {
+    const hasFiles = (e) => e.dataTransfer?.types?.includes('Files')
+
+    const onEnter = (e) => {
+      if (!hasFiles(e)) return
+      e.preventDefault()
+      dragDepth.current++
+      setDropping(true)
+    }
+    const onOver = (e) => {
+      if (!hasFiles(e)) return
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+    }
+    const onLeave = (e) => {
+      if (!hasFiles(e)) return
+      dragDepth.current = Math.max(0, dragDepth.current - 1)
+      if (dragDepth.current === 0) setDropping(false)
+    }
+    const onDrop = (e) => {
+      if (!hasFiles(e)) return
+      e.preventDefault()
+      dragDepth.current = 0
+      setDropping(false)
+      const paths = Array.from(e.dataTransfer.files)
+        .map((f) => window.api.getPathForFile(f))
+        .filter(Boolean)
+      if (paths.length) latest.current.run(() => window.api.importPaths(paths))
+    }
+
+    window.addEventListener('dragenter', onEnter)
+    window.addEventListener('dragover', onOver)
+    window.addEventListener('dragleave', onLeave)
+    window.addEventListener('drop', onDrop)
+    return () => {
+      window.removeEventListener('dragenter', onEnter)
+      window.removeEventListener('dragover', onOver)
+      window.removeEventListener('dragleave', onLeave)
+      window.removeEventListener('drop', onDrop)
+    }
+  }, [])
 
   // ---------- selection + context menu ----------
   const handleCardClick = (e, book) => {
@@ -249,7 +361,7 @@ function App() {
         return next
       })
     } else {
-      setOpenId(book.id)
+      openReader(book.id)
     }
   }
 
@@ -278,6 +390,17 @@ function App() {
       list.push({ divider: true })
       list.push({ label: 'Remove from this collection', onClick: () => removeFrom(view, bookIds) })
     }
+    list.push({ divider: true })
+    if (bookIds.length === 1) {
+      list.push({
+        label: 'Rename…',
+        onClick: () => setDialog({ mode: 'rename-book', bookId: bookIds[0] })
+      })
+    }
+    list.push({
+      label: bookIds.length > 1 ? `Delete ${bookIds.length} from library…` : 'Delete from library…',
+      onClick: () => deleteBooks(bookIds)
+    })
     return list
   }
 
@@ -338,6 +461,7 @@ function App() {
 
   const activeLabel = STATS.find((s) => s.key === filter).label
   const closeMenu = useCallback(() => setMenu(null), [])
+  const importPct = progress ? Math.round((progress.done / progress.total) * 100) : 0
 
   return (
     <div className={`shell ${openId !== null ? 'paused' : ''}`}>
@@ -375,7 +499,12 @@ function App() {
             <option value="read">Recently read</option>
             <option value="rating">Highest rated</option>
           </select>
-          <span className={`status ${busy ? 'busy' : ''}`}>{status}</span>
+          <span className={`status ${busy && !progress ? 'busy' : ''}`}>{status}</span>
+          {progress && (
+            <div className="import-bar">
+              <span style={{ width: `${importPct}%` }} />
+            </div>
+          )}
         </header>
 
         {view !== null && collection && (
@@ -391,7 +520,7 @@ function App() {
             </div>
             <div className="hero-actions">
               {nextUp && (
-                <button className="btn btn-primary" onClick={() => setOpenId(nextUp.id)}>
+                <button className="btn btn-primary" onClick={() => openReader(nextUp.id)}>
                   <Play size={16} /> {nextUp.last_read ? 'Continue' : 'Start reading'}
                 </button>
               )}
@@ -475,8 +604,8 @@ function App() {
             <Library size={44} />
             <h3>Your library is empty</h3>
             <p>
-              Add some comics and they'll show up here. Importing a folder makes a collection from
-              it.
+              Drop comics or folders onto this window, or use the buttons below. A folder becomes a
+              collection.
             </p>
             <div className="actions">
               <button className="btn btn-primary" onClick={importFiles}>
@@ -515,6 +644,13 @@ function App() {
               <FolderMinus size={16} /> Remove
             </button>
           )}
+          <button
+            className="btn"
+            title="Delete from library"
+            onClick={() => deleteBooks([...selected])}
+          >
+            <Trash2 size={16} />
+          </button>
           <button className="btn" title="Clear selection" onClick={clearSelection}>
             <X size={16} />
           </button>
@@ -533,15 +669,49 @@ function App() {
 
       {dialog && (
         <NameDialog
-          title={dialog.mode === 'create' ? 'New collection' : 'Rename collection'}
-          initial={dialog.mode === 'rename' ? (collection?.name ?? '') : ''}
+          title={
+            dialog.mode === 'create'
+              ? 'New collection'
+              : dialog.mode === 'rename-book'
+                ? 'Rename comic'
+                : 'Rename collection'
+          }
+          initial={
+            dialog.mode === 'rename-book'
+              ? (booksById.get(dialog.bookId)?.title ?? '')
+              : dialog.mode === 'rename'
+                ? (collection?.name ?? '')
+                : ''
+          }
+          placeholder={dialog.mode === 'rename-book' ? 'Title' : 'Collection name'}
+          maxLength={dialog.mode === 'rename-book' ? 200 : 80}
           confirmLabel={dialog.mode === 'create' ? 'Create' : 'Rename'}
           onSubmit={submitDialog}
           onCancel={() => setDialog(null)}
         />
       )}
 
-      {openId !== null && <Reader bookId={openId} onClose={closeReader} />}
+      {dropping && (
+        <div className="dropzone">
+          <div className="glass dropzone-card">
+            <Upload size={44} />
+            <h3>Drop to import</h3>
+            <p>Comics, PDFs and EPUBs. A dropped folder becomes a collection.</p>
+          </div>
+        </div>
+      )}
+
+      {openId !== null && (
+        <Reader
+          key={openId}
+          bookId={openId}
+          book={booksById.get(openId)}
+          nextBook={nextBook}
+          onNext={() => nextBook && setOpenId(nextBook.id)}
+          onRate={rate}
+          onClose={closeReader}
+        />
+      )}
     </div>
   )
 }

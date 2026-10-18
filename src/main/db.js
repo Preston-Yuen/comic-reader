@@ -34,14 +34,9 @@ db.exec(`
     );
 `)
 
-// migration: add the rating column to databases created before ratings existed
-if (
-  !db
-    .prepare('PRAGMA table_info(books)')
-    .all()
-    .some((c) => c.name === 'rating')
-) {
-  db.exec('ALTER TABLE books ADD COLUMN rating INTEGER NOT NULL DEFAULT 0')
-}
+// migrations: columns added after the first version of the database
+const have = new Set(db.prepare('PRAGMA table_info(books)').all().map((c) => c.name))
+if (!have.has('rating')) db.exec('ALTER TABLE books ADD COLUMN rating INTEGER NOT NULL DEFAULT 0')
+if (!have.has('rtl')) db.exec('ALTER TABLE books ADD COLUMN rtl INTEGER NOT NULL DEFAULT 0')
 
 export default db

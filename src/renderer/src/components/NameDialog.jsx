@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 
-function NameDialog({ title, initial = '', confirmLabel = 'Save', onSubmit, onCancel }) {
+function NameDialog({
+  title,
+  initial = '',
+  placeholder = 'Collection name',
+  maxLength = 80,
+  confirmLabel = 'Save',
+  onSubmit,
+  onCancel
+}) {
   const [value, setValue] = useState(initial)
   const ref = useRef(null)
 
@@ -22,8 +30,8 @@ function NameDialog({ title, initial = '', confirmLabel = 'Save', onSubmit, onCa
           ref={ref}
           className="field"
           value={value}
-          maxLength={80}
-          placeholder="Collection name"
+          maxLength={maxLength}
+          placeholder={placeholder}
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter') submit()
