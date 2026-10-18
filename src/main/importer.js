@@ -1,16 +1,15 @@
-import { app, dialog, ipcMain } from 'electron'
+import { app, dialog, ipcMain, nativeImage } from 'electron'
 import { promises as fs } from 'fs'
 import { join, basename, dirname, extname } from 'path'
-import StreamZip from 'node-stream-zip'
 import db from './db'
 import { getOrCreateCollection, addToCollection } from './collections'
+import { EXTENSIONS, detectFormat, openBook } from './formats'
+import { natural } from './formats/util'
 
-const IMG = /\.(jpe?g|png|webp|gif)$/i
 const libDir = () => join(app.getPath('userData'), 'library')
 export const coverDir = () => join(app.getPath('userData'), 'covers')
 
-const isCbz = (f) => extname(f).toLowerCase() === '.cbz'
-const natural = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
+const isSupported = (f) => EXTENSIONS.includes(extname(f).slice(1).toLowerCase())
 
 // walk a folder recursively, yielding every file path
 async function* walk(dir) {
@@ -37,10 +36,27 @@ async function pickDest(src) {
   }
 }
 
-// returns { id, isNew }, or null if the file couldn't be imported
-async function importCbz(src) {
-  const { dest, duplicate } = await pickDest(src)
+// small thumbnail so a big library stays light on memory
+function makeCover({ data, mime }) {
+  try {
+    const img = nativeImage.createFromBuffer(Buffer.from(data))
+    if (!img.isEmpty()) {
+      const out = img.getSize().width > 400 ? img.resize({ width: 400, quality: 'good' }) : img
+      return { data: out.toJPEG(85), ext: '.jpg' }
+    }
+  } catch {
+    // fall through to the original image
+  }
+  const ext = { 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' }[mime] || '.jpg'
+  return { data: Buffer.from(data), ext }
+}
 
+// returns { id, isNew } or { error }
+async function importBook(src) {
+  const format = await detectFormat(src)
+  if (!format) return { error: 'unsupported or unreadable file' }
+
+  const { dest, duplicate } = await pickDest(src)
   if (duplicate) {
     const row = db.prepare('SELECT id FROM books WHERE path = ?').get(dest)
     if (row) return { id: row.id, isNew: false }
@@ -48,35 +64,40 @@ async function importCbz(src) {
 
   await fs.copyFile(src, dest)
 
-  let zip
+  let book
+  let id = null
   try {
-    zip = new StreamZip.async({ file: dest })
-    const pages = Object.values(await zip.entries())
-      .filter((e) => !e.isDirectory && IMG.test(e.name))
-      .map((e) => e.name)
-      .sort(natural)
+    book = await openBook(format, dest)
+    if (!book.pageCount) throw new Error('no pages found')
 
-    if (!pages.length) throw new Error('No images in archive')
+    const cover = makeCover(await book.getPage(0))
 
-    const id = db
+    id = db
       .prepare('INSERT INTO books (title, format, path, page_count) VALUES (?, ?, ?, ?)')
-      .run(basename(src, extname(src)), 'cbz', dest, pages.length).lastInsertRowid
+      .run(basename(src, extname(src)), format, dest, book.pageCount).lastInsertRowid
 
-    // first page = cover
-    const coverPath = join(coverDir(), `${id}${extname(pages[0])}`)
-    await fs.writeFile(coverPath, await zip.entryData(pages[0]))
+    const coverPath = join(coverDir(), `${id}${cover.ext}`)
+    await fs.writeFile(coverPath, cover.data)
 
     db.prepare('UPDATE books SET cover_path = ? WHERE id = ?').run(coverPath, id)
     db.prepare('INSERT INTO progress (book_id) VALUES (?)').run(id)
     return { id, isNew: true }
   } catch (err) {
-    console.error('Import failed:', src, err.message)
-    await zip?.close().catch(() => {})
-    zip = null
+    console.error('Import failed:', src, '-', err.message)
+    if (id) db.prepare('DELETE FROM books WHERE id = ?').run(id)
+    try {
+      await book?.close()
+    } catch {
+      // ignore
+    }
     await fs.unlink(dest).catch(() => {})
-    return null
+    return { error: err.message }
   } finally {
-    await zip?.close().catch(() => {})
+    try {
+      await book?.close()
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -89,18 +110,22 @@ async function importMany(paths, groupByFolder) {
   const files = []
   for (const p of paths) {
     if ((await fs.stat(p)).isDirectory()) {
-      for await (const f of walk(p)) if (isCbz(f)) files.push(f)
-    } else if (isCbz(p)) {
+      for await (const f of walk(p)) if (isSupported(f)) files.push(f)
+    } else if (isSupported(p)) {
       files.push(p)
     }
   }
   files.sort(natural)
 
   let added = 0
+  let skipped = 0
   const groups = new Map() // folder name -> book ids, in order
   for (const f of files) {
-    const r = await importCbz(f)
-    if (!r) continue
+    const r = await importBook(f)
+    if (r.error) {
+      skipped++
+      continue
+    }
     if (r.isNew) added++
     if (groupByFolder) {
       const name = basename(dirname(f)) || 'Imported'
@@ -110,20 +135,20 @@ async function importMany(paths, groupByFolder) {
   }
 
   for (const [name, ids] of groups) addToCollection(getOrCreateCollection(name), ids)
-  return { added, collections: groups.size }
+  return { added, skipped, collections: groups.size }
 }
 
 export function registerImportHandlers() {
   ipcMain.handle('import:files', async () => {
     const r = await dialog.showOpenDialog({
       properties: ['openFile', 'multiSelections'],
-      filters: [{ name: 'Comics', extensions: ['cbz'] }]
+      filters: [{ name: 'Comics & books', extensions: EXTENSIONS }]
     })
-    return r.canceled ? { added: 0, collections: 0 } : importMany(r.filePaths, false)
+    return r.canceled ? { added: 0, skipped: 0, collections: 0 } : importMany(r.filePaths, false)
   })
 
   ipcMain.handle('import:folder', async () => {
     const r = await dialog.showOpenDialog({ properties: ['openDirectory'] })
-    return r.canceled ? { added: 0, collections: 0 } : importMany(r.filePaths, true)
+    return r.canceled ? { added: 0, skipped: 0, collections: 0 } : importMany(r.filePaths, true)
   })
 }

@@ -24,14 +24,16 @@
     "better-sqlite3": "^13.0.3",
     "jszip": "^3.10.2",
     "lucide-react": "^1.57.0",
-    "node-stream-zip": "^1.16.0"
+    "mupdf": "^1.28.1",
+    "node-stream-zip": "^1.16.0",
+    "node-unrar-js": "^2.0.2"
   },
   "devDependencies": {
     "@electron-toolkit/eslint-config": "^3.0.0",
     "@electron-toolkit/eslint-config-prettier": "^3.0.1",
     "@vitejs/plugin-react": "^6.1.2",
     "electron": "^44.7.2",
-    "electron-builder": "^26.15.3",
+    "electron-builder": "^26.5.0",
     "electron-vite": "^6.0.0",
     "eslint": "^9.39.5",
     "eslint-plugin-react": "^7.37.5",

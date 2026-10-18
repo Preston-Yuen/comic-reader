@@ -172,8 +172,10 @@ function App() {
     setStatus('Importing...')
     try {
       const r = await fn()
-      const extra = r.collections ? ` · ${r.collections} collection(s) updated` : ''
-      setStatus(`Added ${r.added} book(s)${extra}`)
+      const parts = [`Added ${r.added} book(s)`]
+      if (r.collections) parts.push(`${r.collections} collection(s) updated`)
+      if (r.skipped) parts.push(`${r.skipped} skipped`)
+      setStatus(parts.join(' · '))
       await refresh()
     } catch (err) {
       console.error(err)

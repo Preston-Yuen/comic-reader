@@ -1,36 +1,23 @@
 import { ipcMain } from 'electron'
-import { promises as fs } from 'fs'
-import { extname } from 'path'
-import StreamZip from 'node-stream-zip'
 import db from './db'
+import { openBook } from './formats'
 
-const IMG = /\.(jpe?g|png|webp|gif)$/i
-const MIME = {
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.png': 'image/png',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif'
-}
-
-// keep the currently open book in memory so page turns are instant
+// the open book (archive index / file handle), plus a few rendered pages kept for speed
 let cache = { id: null, promise: null }
+const pageCache = new Map()
+const MAX_CACHED_PAGES = 8
 
 async function loadBook(id) {
-  const row = db.prepare('SELECT path FROM books WHERE id = ?').get(id)
+  const row = db.prepare('SELECT path, format FROM books WHERE id = ?').get(id)
   if (!row) throw new Error('Book not found')
-  const zip = new StreamZip.async({ file: row.path })
-  const pages = Object.values(await zip.entries())
-    .filter((e) => !e.isDirectory && IMG.test(e.name))
-    .map((e) => e.name)
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
-  return { zip, pages }
+  return openBook(row.format, row.path)
 }
 
 function getBook(id) {
   if (cache.id !== id) {
-    // close the previously open book's file handle
-    cache.promise?.then((b) => b.zip.close()).catch(() => {})
+    // close the previously open book
+    cache.promise?.then((b) => b.close()).catch(() => {})
+    pageCache.clear()
     cache = {
       id,
       promise: loadBook(id).catch((e) => {
@@ -42,19 +29,32 @@ function getBook(id) {
   return cache.promise
 }
 
+function getPage(id, index) {
+  const key = `${id}:${index}`
+  let p = pageCache.get(key)
+  if (p) {
+    pageCache.delete(key) // re-added below so recently used pages stay cached
+  } else {
+    p = getBook(id).then((book) => book.getPage(index))
+    p.catch(() => pageCache.delete(key))
+  }
+  pageCache.set(key, p)
+  while (pageCache.size > MAX_CACHED_PAGES) pageCache.delete(pageCache.keys().next().value)
+  return p
+}
+
 // handles comic://page/<bookId>/<pageIndex>
 export async function servePage(url) {
   const [, idStr, indexStr] = url.pathname.split('/')
   const id = parseInt(idStr, 10)
   const index = parseInt(indexStr, 10)
   try {
-    const { zip, pages } = await getBook(id)
-    const name = pages[index]
-    if (!name) return new Response('Page not found', { status: 404 })
-    const data = await zip.entryData(name)
-    return new Response(data, {
-      headers: { 'Content-Type': MIME[extname(name).toLowerCase()] || 'image/jpeg' }
-    })
+    const book = await getBook(id)
+    if (!(index >= 0 && index < book.pageCount)) {
+      return new Response('Page not found', { status: 404 })
+    }
+    const { data, mime } = await getPage(id, index)
+    return new Response(data, { headers: { 'Content-Type': mime } })
   } catch (err) {
     console.error(err)
     return new Response('Error', { status: 500 })
@@ -63,7 +63,7 @@ export async function servePage(url) {
 
 export function registerReaderHandlers() {
   ipcMain.handle('reader:open', async (_, id) => {
-    const { pages } = await getBook(id)
+    const book = await getBook(id)
     const row = db
       .prepare(
         `SELECT b.title, p.current_page
@@ -75,8 +75,8 @@ export function registerReaderHandlers() {
     return {
       id,
       title: row.title,
-      page_count: pages.length,
-      current_page: Math.min(row.current_page ?? 0, pages.length - 1)
+      page_count: book.pageCount,
+      current_page: Math.min(row.current_page ?? 0, book.pageCount - 1)
     }
   })
 

@@ -49,6 +49,9 @@ function BookCard({
       <div className="cover-wrap">
         <img className="cover" src={book.cover_url} alt={book.title} draggable={false} />
         {order != null && <span className="badge">{order}</span>}
+        {book.format && book.format !== 'cbz' && (
+          <span className="fmt">{book.format.toUpperCase()}</span>
+        )}
         {selected && (
           <span className="check">
             <Check size={14} strokeWidth={3} />
