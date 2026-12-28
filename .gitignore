@@ -4,3 +4,22 @@ out
 .DS_Store
 .eslintcache
 *.log*
+
+# Local settings and credentials
+.idea/
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local library data
+*.db
+*.db-*
+*.sqlite*
+*.cbz
+*.cbr
+*.epub
